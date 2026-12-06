@@ -51,7 +51,7 @@
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
-              v-for="action in meta.actions"
+              v-for="action in rowActions(row)"
               :key="action"
               class="link"
               type="button"
@@ -70,21 +70,62 @@
       </tbody>
     </table></div>
 
+    <VitalFactsPanel
+      v-if="isVital"
+      :rows="rows"
+      @retest="openRetest"
+      @resume="openResume"
+    />
+    <ReportCitationPanel
+      v-else-if="isReport"
+      :rows="rows"
+      @cite="openCite"
+      @confirm="onConfirmCitation"
+      @keep="onKeepCitation"
+      @recheck="onRecheckCitation"
+      @complete="onCompleteRecheck"
+    />
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
-        <label v-for="field in meta.fields" :key="field" class="create-field">
+        <label v-for="field in formFields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="requiredFields.includes(field)" />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
+          <button
+            v-if="isVital"
+            class="btn"
+            data-testid="save-draft"
+            type="button"
+            @click="submitDraft"
+          >
+            暂存半条草稿
+          </button>
           <button class="btn primary" data-testid="submit-create" type="submit" :disabled="creating">
             {{ creating ? '提交中…' : '确认登记' }}
           </button>
         </div>
       </form>
     </div>
+
+    <VitalRetestModal
+      :open="vitalModalOpen"
+      :row="vitalModalRow"
+      :mode="vitalModalMode"
+      @close="closeVitalModal"
+      @submit="onVitalModalSubmit"
+    />
+
+    <CiteVitalModal
+      :open="citeModalOpen"
+      :report="citeModalRow"
+      :vitals="citableVitals"
+      @close="citeModalOpen = false"
+      @submit="onCiteSubmit"
+    />
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
@@ -94,27 +135,61 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 
+import CiteVitalModal from '@/components/CiteVitalModal.vue'
+import ReportCitationPanel from '@/components/ReportCitationPanel.vue'
+import VitalFactsPanel from '@/components/VitalFactsPanel.vue'
+import VitalRetestModal from '@/components/VitalRetestModal.vue'
 import {
+  citeVitalReading,
+  completeVitalRecheck,
+  confirmVitalCitation,
   createEntry,
   downloadEntries,
+  keepInitialVitalCitation,
+  listCitableVitals,
   listEntries,
   moduleMeta,
+  registerVitalRetest,
+  requestVitalRecheck,
+  resumeVitalDraft,
   runAction as applyAction,
+  saveVitalDraft,
 } from '@/api/local-service'
+import { domainFor } from '@/domain'
+import type { ReportCitation } from '@/domain/report-citations'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const isVital = props.moduleKey === 'vital'
+const isReport = props.moduleKey === 'report'
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
+const domain = domainFor(props.moduleKey) as {
+  EDITABLE_FIELDS?: string[]
+  REQUIRED_FIELDS?: string[]
+}
+const formFields = domain.EDITABLE_FIELDS ?? meta.fields
+const requiredFields = domain.REQUIRED_FIELDS ?? meta.fields.slice(0, 3)
+const filterFields = formFields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+
+// 生命体征：复测登记 / 草稿恢复弹窗
+const vitalModalOpen = ref(false)
+const vitalModalRow = ref<EntryRow | null>(null)
+const vitalModalMode = ref<'retest' | 'resume'>('retest')
+
+// 出警简报：引用选择弹窗
+const citeModalOpen = ref(false)
+const citeModalRow = ref<EntryRow | null>(null)
+const citableVitals = ref<EntryRow[]>([])
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -130,6 +205,18 @@ const statusSummary = computed(() =>
   })),
 )
 
+// 复合动作在动作列按行状态收敛，避免对草稿/已确认记录给出无效入口。
+function rowActions(row: EntryRow): string[] {
+  if (isVital) {
+    const base = ['提交确认', '体征确认', '撤回记录']
+    return String(row.status) === '草稿' ? ['恢复半条草稿', ...base] : ['登记复测', ...base]
+  }
+  if (isReport) {
+    return ['引用体征读数', '提交确认', '简报确认', '撤回记录']
+  }
+  return meta.actions
+}
+
 function resetFilters() {
   filters.value = {}
   void reload()
@@ -144,8 +231,12 @@ async function exportRows() {
   }
 }
 
+function blankForm(): Record<string, string> {
+  return Object.fromEntries(formFields.map((field) => [field, '']))
+}
+
 function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  createValues.value = blankForm()
   errorMessage.value = ''
   showCreate.value = true
 }
@@ -165,8 +256,32 @@ async function submitCreate() {
   }
 }
 
+// 生命体征：半成品草稿持久化，刷新/重进后仍可恢复；简报里仅列为待核。
+async function submitDraft() {
+  errorMessage.value = ''
+  const result = saveVitalDraft(createValues.value)
+  if (!result.ok) {
+    errorMessage.value = result.message
+    return
+  }
+  showCreate.value = false
+  await reload()
+}
+
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  if (isVital && action === '登记复测') {
+    openRetest(row)
+    return
+  }
+  if (isVital && action === '恢复半条草稿') {
+    openResume(row)
+    return
+  }
+  if (isReport && action === '引用体征读数') {
+    openCite(row)
+    return
+  }
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
@@ -174,6 +289,82 @@ async function runAction(action: string, row: EntryRow) {
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
+}
+
+function openRetest(row: EntryRow) {
+  vitalModalRow.value = row
+  vitalModalMode.value = 'retest'
+  vitalModalOpen.value = true
+}
+
+function openResume(row: EntryRow) {
+  vitalModalRow.value = row
+  vitalModalMode.value = 'resume'
+  vitalModalOpen.value = true
+}
+
+function closeVitalModal() {
+  vitalModalOpen.value = false
+  vitalModalRow.value = null
+}
+
+async function onVitalModalSubmit(row: EntryRow, values: Record<string, string>) {
+  const result =
+    vitalModalMode.value === 'retest'
+      ? registerVitalRetest(Number(row.id), values)
+      : resumeVitalDraft(Number(row.id), values)
+  if (!result.ok) {
+    errorMessage.value = result.message
+    return
+  }
+  errorMessage.value = ''
+  closeVitalModal()
+  await reload()
+}
+
+function openCite(row: EntryRow) {
+  citeModalRow.value = row
+  citableVitals.value = listCitableVitals()
+  citeModalOpen.value = true
+}
+
+async function onCiteSubmit(report: EntryRow, vitalId: number, values: Record<string, string>) {
+  const result = citeVitalReading(Number(report.id), vitalId, values)
+  if (!result.ok) {
+    errorMessage.value = result.message
+    return
+  }
+  errorMessage.value = ''
+  citeModalOpen.value = false
+  await reload()
+}
+
+function actorOf(citation: ReportCitation, actor: string): Record<string, string> {
+  return { 负责人: actor }
+}
+
+async function onConfirmCitation(row: EntryRow, citation: ReportCitation, actor: string) {
+  const result = confirmVitalCitation(Number(row.id), citation.citationId, actorOf(citation, actor))
+  errorMessage.value = result.ok ? '' : result.message
+  await reload()
+}
+
+async function onKeepCitation(row: EntryRow, citation: ReportCitation, actor: string) {
+  const result = keepInitialVitalCitation(Number(row.id), citation.citationId, actorOf(citation, actor))
+  errorMessage.value = result.ok ? '' : result.message
+  await reload()
+}
+
+async function onRecheckCitation(row: EntryRow, citation: ReportCitation, actor: string) {
+  const result = requestVitalRecheck(Number(row.id), citation.citationId, actorOf(citation, actor))
+  errorMessage.value = result.ok ? '' : result.message
+  await reload()
+}
+
+async function onCompleteRecheck(row: EntryRow, citation: ReportCitation, actor: string) {
+  const result = completeVitalRecheck(Number(row.id), citation.citationId, actorOf(citation, actor))
+  errorMessage.value = result.ok ? '' : result.message
+  await reload()
 }
 
 let requestNumber = 0
@@ -190,5 +381,20 @@ async function reload() {
   }
 }
 
-onMounted(reload)
+// 手机恢复前台（含从简报返回、刷新后 bfcache 恢复）：重新核对本机持久化数据，
+// 中断期间补报的复测与已办引用都能对上，且仍指向源记录。
+function handleVisibility() {
+  if (document.visibilityState === 'visible') void reload()
+}
+
+onMounted(() => {
+  void reload()
+  document.addEventListener('visibilitychange', handleVisibility)
+  window.addEventListener('pageshow', handleVisibility)
+})
+
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibility)
+  window.removeEventListener('pageshow', handleVisibility)
+})
 </script>
